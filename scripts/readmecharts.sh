@@ -1,32 +1,12 @@
 #!/bin/bash
+set -euo pipefail
 
-# formats
-formats=("DCI_2K:2048:1080")
-
-# transforms
-transforms=("sRGB")
-
-# types
-types=("stepchart" "colorchecker")
-
-# loop through the formats and split each value into name, width, and height
-for format in "${formats[@]}"; do
-    IFS=':' read -r name width height <<< "$format"
-
-    # loop through the transforms
-    for transform in "${transforms[@]}"; do
-
-        # loop through the types
-        for type in "${types[@]}"; do
-            image_option="--transform $transform --outputtype $type"
-            image_suffix="_to_${transform}_${type}"
-
-            # png
-            output_file="./logctool_LogC3${image_suffix}_${name}.png"
-            logctool="./logctool --ei 800 --dataformat float --outputwidth $width --outputheight $height --outputfilename $output_file $image_option"
-            echo "creating PNG $output_file"
-            $logctool
-            echo "command: $logctool"
-        done
-    done
+# Display-ready sRGB examples, generated through the same complete OCIO pair.
+# Camera and CG download charts retain their actual encoding and labels.
+logctool="${LOGCTOOL:-./logctool}"
+output_dir="${OUTPUT_DIR:-.}"
+mkdir -p "$output_dir"
+for type in stepchart classic digitalsg; do
+    "$logctool" --transform sRGB --dataformat uint8 --outputwidth 2048 --outputheight 1080 \
+        --outputtype "$type" --outputfilename "$output_dir/logctool_Rec709_sRGB_${type}_DCI_2K.png"
 done

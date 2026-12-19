@@ -1,78 +1,86 @@
-//
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2022 - present Mikael Sundell.
-//
 
-#include <iostream>
-#include <fstream>
-#include <vector>
+#include "colorspace.h"
+
 #include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <memory>
 #include <regex>
 #include <variant>
+#include <vector>
 
 // imath
 #include <Imath/ImathMatrix.h>
 #include <Imath/ImathVec.h>
 
 // openimageio
-#include <OpenImageIO/imageio.h>
-#include <OpenImageIO/typedesc.h>
 #include <OpenImageIO/argparse.h>
 #include <OpenImageIO/filesystem.h>
-#include <OpenImageIO/sysutil.h>
-
 #include <OpenImageIO/imagebuf.h>
 #include <OpenImageIO/imagebufalgo.h>
+#include <OpenImageIO/imageio.h>
+#include <OpenImageIO/sysutil.h>
+#include <OpenImageIO/typedesc.h>
 
 using namespace OIIO;
 
 // opencolorio
 #include <OpenColorIO/OpenColorIO.h>
-using namespace OpenColorIO_v2_5;
+namespace OCIO = OCIO_NAMESPACE;
+using namespace OCIO;
 
 // boost
-#include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/json_parser.hpp>
+#include <boost/property_tree/ptree.hpp>
 
 using namespace boost::property_tree;
 
 // prints
-template <typename T>
+template<typename T>
 static void
-print_info(std::string param, const T& value = T()) {
+print_info(std::string param, const T& value = T())
+{
     std::cout << "info: " << param << value << std::endl;
 }
 
 static void
-print_info(std::string param) {
+print_info(std::string param)
+{
     print_info<std::string>(param);
 }
 
-template <typename T>
+template<typename T>
 static void
-print_warning(std::string param, const T& value = T()) {
+print_warning(std::string param, const T& value = T())
+{
     std::cout << "warning: " << param << value << std::endl;
 }
 
 static void
-print_warning(std::string param) {
+print_warning(std::string param)
+{
     print_warning<std::string>(param);
 }
 
-template <typename T>
+template<typename T>
 static void
-print_error(std::string param, const T& value = T()) {
+print_error(std::string param, const T& value = T())
+{
     std::cerr << "error: " << param << value << std::endl;
 }
 
 static void
-print_error(std::string param) {
+print_error(std::string param)
+{
     print_error<std::string>(param);
 }
 
 // logc tool
-struct LogCTool
-{
+struct LogCTool {
     bool help = false;
     bool verbose = false;
     bool transforms = false;
@@ -83,6 +91,8 @@ struct LogCTool
     float midgray = 0.18;
     std::string dataformat = "float";
     std::string transform;
+    std::string logc = "LogC3";
+    std::string ocioconfig;
     std::string outputtype = "stepchart";
     std::string outputfilename;
     std::string outputfalsecolorcubefile;
@@ -101,7 +111,8 @@ print_help(ArgParse& ap)
     ap.print_help();
 }
 
-std::string datetime()
+std::string
+datetime()
 {
     std::time_t now = time(NULL);
     struct tm tm;
@@ -111,14 +122,15 @@ std::string datetime()
     return std::string(datetime);
 }
 
-Imath::Vec3<float> hsv_to_rgb(const Imath::Vec3<float>& hsv) {
+Imath::Vec3<float>
+hsv_to_rgb(const Imath::Vec3<float>& hsv)
+{
     float hue = hsv.x;
     float saturation = hsv.y;
     float value = hsv.z;
-    if (hue < std::numeric_limits<float>::epsilon()) {
-        return Imath::Vec3<float>(0, 0, 0);
-    }
-    
+    hue = std::fmod(hue, 360.0f);
+    if (hue < 0)
+        hue += 360.0f;
     int hi = static_cast<int>(std::floor(hue / 60.0f)) % 6;
     float f = hue / 60.0f - static_cast<float>(hi);
     float p = value * (1.0f - saturation);
@@ -127,75 +139,113 @@ Imath::Vec3<float> hsv_to_rgb(const Imath::Vec3<float>& hsv) {
 
     float r, g, b;
     switch (hi) {
-        case 0: r = value; g = t; b = p; break;
-        case 1: r = q; g = value; b = p; break;
-        case 2: r = p; g = value; b = t; break;
-        case 3: r = p; g = q; b = value; break;
-        case 4: r = t; g = p; b = value; break;
-        case 5: r = value; g = p; b = q; break;
+    case 0:
+        r = value;
+        g = t;
+        b = p;
+        break;
+    case 1:
+        r = q;
+        g = value;
+        b = p;
+        break;
+    case 2:
+        r = p;
+        g = value;
+        b = t;
+        break;
+    case 3:
+        r = p;
+        g = q;
+        b = value;
+        break;
+    case 4:
+        r = t;
+        g = p;
+        b = value;
+        break;
+    case 5:
+        r = value;
+        g = p;
+        b = q;
+        break;
     }
 
     return Imath::Vec3<float>(r, g, b);
 }
 
-float pow_gamma(float value, float gamma) {
-    return pow(value, gamma);
-}
-
-int _10bit_to_int(int value)
+float
+srgb_to_linear(float value)
 {
-    return (value >> 6); // bit shift by 6 for 10 bit representation
+    return value <= .04045f ? value / 12.92f : std::pow((value + .055f) / 1.055f, 2.4f);
 }
 
-std::string float_to_str(float value)
+int
+_10bit_to_int(int value)
+{
+    return (value >> 6);  // bit shift by 6 for 10 bit representation
+}
+
+std::string
+float_to_str(float value, int precision = 2)
 {
     std::ostringstream oss;
-    oss << std::fixed << std::setprecision(2) << value;
+    oss << std::fixed << std::setprecision(precision) << value;
     return oss.str();
 }
 
-std::string percent_to_str(float value)
+std::string
+percent_to_str(float value)
 {
     std::ostringstream oss;
-    oss << static_cast<int>(value * 100) << '%';
+    oss << std::fixed << std::setprecision(1) << value * 100 << '%';
     return oss.str();
 }
 
-std::string int_to_str(int value)
+std::string
+int_to_str(uint64_t value)
 {
     return std::to_string(value);
 }
 
-std::string _10bit_to_str(int value)
+std::string
+_10bit_to_str(int value)
 {
-    return std::to_string(_10bit_to_int(value)); // 10bit stored 16bit and bitshifted for strings
+    return std::to_string(_10bit_to_int(value));  // 10bit stored 16bit and bitshifted for strings
 }
 
-std::string program_path(const std::string& path)
+std::string
+program_path(const std::string& path)
 {
     return Filesystem::parent_path(Sysutil::this_program_path()) + path;
 }
 
-std::string font_path(const std::string& font)
+std::string
+font_path(const std::string& font)
 {
     return Filesystem::parent_path(Sysutil::this_program_path()) + "/fonts/" + font;
 }
 
-std::string resources_path(const std::string& resource)
+std::string
+resources_path(const std::string& resource)
 {
     return Filesystem::parent_path(Sysutil::this_program_path()) + "/resources/" + resource;
 }
 
-Imath::Vec3<float> mult_matrix(const Imath::Vec3<float>& src, const Imath::Matrix33<float>& matrix) {
-    return src * matrix.transposed(); // imath row-order from column-order convention
+Imath::Vec3<float>
+mult_matrix(const Imath::Vec3<float>& src, const Imath::Matrix33<float>& matrix)
+{
+    return src * matrix.transposed();  // imath row-order from column-order convention
 }
 
 // Color space and conversions, with support for illuminants and white point adaptation.
 // https://github.com/mikaelsundell/colortool
-Imath::Vec3<float> lab_to_d50(const Imath::Vec3<float>& src) {
-    const double Xn = 0.9642;
+Imath::Vec3<float>
+lab_to_d50(const Imath::Vec3<float>& src)
+{
+    const double Xn = 0.96422;
     const double Yn = 1.00000;
-    const double Zn = 0.8251;
+    const double Zn = 0.82521;
     double fy = (src.x + 16.0) / 116.0;
     double fx = fy + (src.y / 500.0);
     double fz = fy - (src.z / 200.0);
@@ -210,61 +260,30 @@ Imath::Vec3<float> lab_to_d50(const Imath::Vec3<float>& src) {
     return Imath::Vec3<float>(X, Y, Z);
 }
 
-Imath::Vec3<float> d50_to_d65(const Imath::Vec3<float>& src) {
-    Imath::Matrix33<float> matrix(
-      0.9555766f, -0.0230393f, 0.0631636f,
-      -0.0282895f, 1.0099416f, 0.0210077f,
-      0.0122982f, -0.020483f, 1.3299098f);
+Imath::Vec3<float>
+d50_to_d65(const Imath::Vec3<float>& src)
+{
+    // Bradford adaptation from the Lab D50 white (.96422, 1, .82521)
+    // to the exact D65 xy white (.3127, .3290) used by AWG3.
+    Imath::Matrix33<float> matrix(0.955536672049145f, -0.0230601727449711f, 0.0632184896855547f, -0.0283153746945894f,
+                                  1.00995141221114f, 0.0210259671803239f, 0.0123087532118018f, -0.0205005991934192f,
+                                  1.33019474307317f);
     return mult_matrix(src, matrix);
 }
 
-// logc3 colorspace
-struct LogC3Colorspace
-{
-    int ei;
-    float cut;
-    float a;
-    float b;
-    float c;
-    float d;
-    float e;
-    float f;
-    float lin2log(float lin)
-    {
-        return ((lin > cut) ? c * log10(a * lin + b) + d : e * lin + f);
-    }
-    float log2lin(float log)
-    {
-        return ((log > e * cut + f) ? (pow(10, (log - d) / c) - b) / a : (log - f) / e);
-    }
-    Imath::Vec3<float> xyz_from_awg3(Imath::Vec3<float> color)
-    {
-        Imath::Matrix33<float> matrix(
-            1.789066f, -0.482534f, -0.200076f,
-            -0.639849f, 1.396400f, 0.194432f,
-            -0.041532f, 0.082335f, 0.878868f);
-        return mult_matrix(color, matrix);
-    }
-    Imath::Vec3<float> awg3_from_xyz(Imath::Vec3<float> color)
-    {
-        Imath::Matrix33<float> matrix(
-            0.638008f, 0.214704f, 0.097744f,
-            0.291954f, 0.823841f, -0.115795f,
-            0.002798f, -0.067034f, 1.153294f);
-        return mult_matrix(color, matrix);
-    }
+// Shared processor used by every chart, background, and diagnostic LUT path.
+struct ImageTransform {
+    std::shared_ptr<logc::ColorTransform> conversion;
+
+    void applyRGB(float* rgb) const { conversion->applyRGB(rgb); }
+
+    void applyXYZ(float* xyzD65) const { conversion->applyXYZ(xyzD65); }
 };
 
-// lut transform
-struct LutTransform
-{
-    std::string description;
-    std::string filename;
-};
+using ImageTransformPtr = std::shared_ptr<ImageTransform>;
 
 // patch
-struct Patch
-{
+struct Patch {
     int no;
     std::string name;
     float cieLabd50_l;
@@ -279,7 +298,8 @@ struct Patch
     float munsell_chroma;
 };
 
-std::vector<Patch> load_patches(const std::string& jsonfile)
+std::vector<Patch>
+load_patches(const std::string& jsonfile)
 {
     std::vector<Patch> patches;
     std::ifstream json(jsonfile);
@@ -320,54 +340,31 @@ std::vector<Patch> load_patches(const std::string& jsonfile)
     return patches;
 }
 
-void render_patches(
-    ImageBuf& imageBuf,
-    const std::vector<Patch>& patches,
-    int patchrows,
-    int patchcols,
-    int patchwidth,
-    int patchheight,
-    int spacing,
-    float sizecode,
-    float sizelabel,
-    LogC3Colorspace& colorspace,
-    const TypeDesc& typedesc,
-    bool is10bit,
-    float typelimit,
-    bool outputlinear,
-    const ConstCPUProcessorRcPtr& transformProcessor,
-    bool outputnolabels,
-    bool row_order
-) {
+void
+render_patches(ImageBuf& imageBuf, const std::vector<Patch>& patches, int patchrows, int patchcols, int patchwidth,
+               int patchheight, int spacing, float sizecode, float sizelabel, const TypeDesc& typedesc, bool is10bit,
+               double typelimit, const ImageTransformPtr& transformProcessor, bool outputnolabels, bool row_order)
+{
     const int width = imageBuf.spec().width;
     const int height = imageBuf.spec().height;
     const int channels = imageBuf.nchannels();
 
     const std::string fontfile = font_path("Roboto.ttf");
-    const float fontcolor[4] = {1,1,1,1};
 
     for (int row = 0; row < patchrows; ++row) {
         for (int col = 0; col < patchcols; ++col) {
-            const int no = row_order ? (row * patchcols + col)
-                                     : (col * patchrows + row);
+            const int no = row_order ? (row * patchcols + col) : (col * patchrows + row);
 
             const auto& patch = patches[no];
 
-            Imath::Vec3<float> xyz =
-                d50_to_d65(lab_to_d50(Imath::Vec3<float>(
-                    patch.cieLabd50_l, patch.cieLabd50_a, patch.cieLabd50_b)));
+            Imath::Vec3<float> xyz = d50_to_d65(
+                lab_to_d50(Imath::Vec3<float>(patch.cieLabd50_l, patch.cieLabd50_a, patch.cieLabd50_b)));
 
-            Imath::Vec3<float> awg = colorspace.xyz_from_awg3(xyz);
-            Imath::Vec3<float> out =
-                outputlinear
-                    ? awg
-                    : Imath::Vec3<float>(colorspace.lin2log(awg.x),
-                                         colorspace.lin2log(awg.y),
-                                         colorspace.lin2log(awg.z));
+            Imath::Vec3<float> out = xyz;
 
             if (transformProcessor) {
                 float rgb[3] = { out.x, out.y, out.z };
-                transformProcessor->applyRGB(rgb);
+                transformProcessor->applyXYZ(rgb);
                 out.setValue(rgb[0], rgb[1], rgb[2]);
             }
 
@@ -376,96 +373,68 @@ void render_patches(
             const int x1 = x0 + patchwidth;
             const int y1 = y0 + patchheight;
 
-            ImageBufAlgo::fill(
-                imageBuf,
-                { out.x, out.y, out.z },
-                ROI(x0, x1, y0, y1, 0, 1, 0, std::min(3, channels)));
+            ImageBufAlgo::fill(imageBuf, { out.x, out.y, out.z }, ROI(x0, x1, y0, y1, 0, 1, 0, std::min(3, channels)));
 
             if (!outputnolabels) {
+                const float ink = patch.cieLabd50_l > 60 ? 0.0f : 1.0f;
+                const float fontcolor[4] = { ink, ink, ink, 1 };
                 std::string code;
                 if (typedesc.is_floating_point()) {
-                    code = float_to_str(out.x) + ", "
-                         + float_to_str(out.y) + ", "
-                         + float_to_str(out.z);
-                } else {
-                    auto q = [&](float f)->int {
-                        f = std::max(0.0f, std::min(1.0f, f));
-                        return (int)std::lround(f * typelimit);
+                    code = float_to_str(out.x) + ", " + float_to_str(out.y) + ", " + float_to_str(out.z);
+                }
+                else {
+                    auto q = [&](float f) -> uint32_t {
+                        return static_cast<uint32_t>(std::llround(std::max(0.0, std::min(1.0, double(f))) * typelimit));
                     };
-                    int xi = q(out.x), yi = q(out.y), zi = q(out.z);
+                    uint32_t xi = q(out.x), yi = q(out.y), zi = q(out.z);
                     if (is10bit) {
-                        code = _10bit_to_str(xi) + ", "
-                             + _10bit_to_str(yi) + ", "
-                             + _10bit_to_str(zi);
-                    } else {
-                        code = int_to_str(xi) + ", "
-                             + int_to_str(yi) + ", "
-                             + int_to_str(zi);
+                        code = _10bit_to_str(xi) + ", " + _10bit_to_str(yi) + ", " + _10bit_to_str(zi);
+                    }
+                    else {
+                        code = int_to_str(xi) + ", " + int_to_str(yi) + ", " + int_to_str(zi);
                     }
                 }
 
-                const int cx = x0 + patchwidth/2;
+                const int cx = x0 + patchwidth / 2;
                 const int ty = y0;
 
-                ImageBufAlgo::render_text(
-                    imageBuf, cx, ty + (int)std::round(patchheight * 0.50f),
-                    patch.name, sizecode, fontfile, fontcolor,
-                    ImageBufAlgo::TextAlignX::Center,
-                    ImageBufAlgo::TextAlignY::Center);
+                ImageBufAlgo::render_text(imageBuf, cx, ty + (int)std::round(patchheight * 0.50f), patch.name, sizecode,
+                                          fontfile, fontcolor, ImageBufAlgo::TextAlignX::Center,
+                                          ImageBufAlgo::TextAlignY::Center);
 
-                ImageBufAlgo::render_text(
-                    imageBuf, cx, ty + (int)std::round(patchheight * 0.9f),
-                    code, sizelabel, fontfile, fontcolor,
-                    ImageBufAlgo::TextAlignX::Center,
-                    ImageBufAlgo::TextAlignY::Center);
+                ImageBufAlgo::render_text(imageBuf, cx, ty + (int)std::round(patchheight * 0.9f), code, sizelabel,
+                                          fontfile, fontcolor, ImageBufAlgo::TextAlignX::Center,
+                                          ImageBufAlgo::TextAlignY::Center);
             }
         }
     }
 }
 
-static void render_reference_patches(
-    OIIO::ImageBuf& imageBuf,
-    const std::vector<Patch>& patches,
-    int referencex,
-    int referenceheight,
-    int spacing,
-    float sizecode,
-    float sizelabel,
-    LogC3Colorspace& colorspace,
-    const OIIO::TypeDesc& typedesc,
-    bool is10bit,
-    float typelimit,
-    bool outputlinear,
-    const OpenColorIO_v2_5::ConstCPUProcessorRcPtr& transformProcessor,
-    bool outputnolabels,
-    int white_index,
-    int black_index
-) {
+static void
+render_reference_patches(OIIO::ImageBuf& imageBuf, const std::vector<Patch>& patches, int referencex,
+                         int referenceheight, int spacing, float sizecode, float sizelabel,
+                         const OIIO::TypeDesc& typedesc, bool is10bit, double typelimit,
+                         const ImageTransformPtr& transformProcessor, bool outputnolabels, int white_index,
+                         int black_index)
+{
     const int width = imageBuf.spec().width;
     const int height = imageBuf.spec().height;
     const int nch = imageBuf.nchannels();
 
     const int indices[2] = { white_index, black_index };
     const std::string fontfile = font_path("Roboto.ttf");
-    const float fontcolor[4] = { 1, 1, 1, 1 };
 
     for (int i = 0; i < 2; ++i) {
-        const auto& patch = patches[ indices[i] ];
+        const auto& patch = patches[indices[i]];
 
-        Imath::Vec3<float> xyz =
-            d50_to_d65(lab_to_d50(Imath::Vec3<float>(
-                patch.cieLabd50_l, patch.cieLabd50_a, patch.cieLabd50_b)));
+        Imath::Vec3<float> xyz = d50_to_d65(
+            lab_to_d50(Imath::Vec3<float>(patch.cieLabd50_l, patch.cieLabd50_a, patch.cieLabd50_b)));
 
-        Imath::Vec3<float> awg = colorspace.xyz_from_awg3(xyz);
-        Imath::Vec3<float> out = outputlinear
-            ? awg
-            : Imath::Vec3<float>(colorspace.lin2log(awg.x),
-                                 colorspace.lin2log(awg.y),
-                                 colorspace.lin2log(awg.z));
+        Imath::Vec3<float> out = xyz;
 
         if (transformProcessor) {
             float rgb[3] = { out.x, out.y, out.z };
-            transformProcessor->applyRGB(rgb);
+            transformProcessor->applyXYZ(rgb);
             out.setValue(rgb[0], rgb[1], rgb[2]);
         }
 
@@ -474,103 +443,74 @@ static void render_reference_patches(
         const int y0 = i * (referenceheight + spacing) + spacing;
         const int y1 = y0 + referenceheight - 1;
 
-        ImageBufAlgo::fill(
-            imageBuf,
-            { out.x, out.y, out.z },
-            OIIO::ROI(x0, x1, y0, y1, 0, 1, 0, std::min(3, nch)));
+        ImageBufAlgo::fill(imageBuf, { out.x, out.y, out.z }, OIIO::ROI(x0, x1, y0, y1, 0, 1, 0, std::min(3, nch)));
 
         if (!outputnolabels) {
+            const float ink = patch.cieLabd50_l > 60 ? 0.0f : 1.0f;
+            const float fontcolor[4] = { ink, ink, ink, 1 };
             std::string code;
             if (typedesc.is_floating_point()) {
-                code = float_to_str(out.x) + ", " +
-                       float_to_str(out.y) + ", " +
-                       float_to_str(out.z);
-            } else {
-                auto q = [&](float f)->int {
-                    f = std::max(0.0f, std::min(1.0f, f));
-                    return (int)std::lround(f * typelimit);
+                code = float_to_str(out.x) + ", " + float_to_str(out.y) + ", " + float_to_str(out.z);
+            }
+            else {
+                auto q = [&](float f) -> uint32_t {
+                    return static_cast<uint32_t>(std::llround(std::max(0.0, std::min(1.0, double(f))) * typelimit));
                 };
-                int xi = q(out.x), yi = q(out.y), zi = q(out.z);
+                uint32_t xi = q(out.x), yi = q(out.y), zi = q(out.z);
                 if (is10bit) {
-                    code = _10bit_to_str(xi) + ", " +
-                           _10bit_to_str(yi) + ", " +
-                           _10bit_to_str(zi);
-                } else {
-                    code = int_to_str(xi) + ", " +
-                           int_to_str(yi) + ", " +
-                           int_to_str(zi);
+                    code = _10bit_to_str(xi) + ", " + _10bit_to_str(yi) + ", " + _10bit_to_str(zi);
+                }
+                else {
+                    code = int_to_str(xi) + ", " + int_to_str(yi) + ", " + int_to_str(zi);
                 }
             }
 
             const int cx = referencex + ((width - referencex - spacing) / 2);
 
-            ImageBufAlgo::render_text(
-                imageBuf, cx, y0 + (int)std::round(referenceheight * 0.48f),
-                patch.name, sizecode, fontfile, fontcolor,
-                ImageBufAlgo::TextAlignX::Center, ImageBufAlgo::TextAlignY::Center);
+            ImageBufAlgo::render_text(imageBuf, cx, y0 + (int)std::round(referenceheight * 0.48f), patch.name, sizecode,
+                                      fontfile, fontcolor, ImageBufAlgo::TextAlignX::Center,
+                                      ImageBufAlgo::TextAlignY::Center);
 
-            ImageBufAlgo::render_text(
-                imageBuf, cx, y0 + (int)std::round(referenceheight * 0.55f),
-                code, sizelabel, fontfile, fontcolor,
-                ImageBufAlgo::TextAlignX::Center, ImageBufAlgo::TextAlignY::Center);
+            ImageBufAlgo::render_text(imageBuf, cx, y0 + (int)std::round(referenceheight * 0.55f), code, sizelabel,
+                                      fontfile, fontcolor, ImageBufAlgo::TextAlignX::Center,
+                                      ImageBufAlgo::TextAlignY::Center);
         }
     }
 }
 
-void render_labels(
-    OIIO::ImageBuf& imageBuf,
-    const std::string& dataformat,
-    const std::string& outputfilename,
-    const std::string& right_label,
-    const std::string& transform
-) {
-    const int width  = imageBuf.spec().width;
+void
+render_labels(OIIO::ImageBuf& imageBuf, const std::string& dataformat, const std::string& outputfilename,
+              const std::string& right_label, const std::string& transform)
+{
+    const int width = imageBuf.spec().width;
     const int height = imageBuf.spec().height;
 
     const float fontsmall = height * 0.025f;
-    const float xpad = width  * 0.02f;
+    const float fontlabel = height * 0.018f;
+    const float xpad = width * 0.02f;
     const float ybase = height - height * 0.04f;
-    const float fontcolor[4] = {1,1,1,1};
+    const float fontcolor[4] = { 1, 1, 1, 1 };
     const std::string fontfile = font_path("Roboto.ttf");
 
-    std::string left =
-        std::string("Logctool ") + datetime() + " " +
-        Filesystem::filename(outputfilename) + " (" +
-        dataformat + " " +
-        std::to_string(width) + "x" + std::to_string(height) + ")";
+    std::string left = std::string("Logctool ") + datetime() + " " + Filesystem::filename(outputfilename) + " ("
+                       + dataformat + " " + std::to_string(width) + "x" + std::to_string(height) + ")";
 
-    if (!transform.empty()) {
-        left += " - transform: " + transform;
-    }
+    OIIO::ImageBufAlgo::render_text(imageBuf, (int)std::round(xpad), (int)std::round(ybase - fontsmall * 1.15f),
+                                    transform, fontlabel, fontfile, fontcolor, OIIO::ImageBufAlgo::TextAlignX::Left,
+                                    OIIO::ImageBufAlgo::TextAlignY::Center);
 
-    OIIO::ImageBufAlgo::render_text(
-        imageBuf,
-        (int)std::round(xpad),
-        (int)std::round(ybase),
-        left,
-        fontsmall,
-        fontfile,
-        fontcolor,
-        OIIO::ImageBufAlgo::TextAlignX::Left,
-        OIIO::ImageBufAlgo::TextAlignY::Center
-    );
+    OIIO::ImageBufAlgo::render_text(imageBuf, (int)std::round(xpad), (int)std::round(ybase), left, fontsmall, fontfile,
+                                    fontcolor, OIIO::ImageBufAlgo::TextAlignX::Left,
+                                    OIIO::ImageBufAlgo::TextAlignY::Center);
 
-    OIIO::ImageBufAlgo::render_text(
-        imageBuf,
-        (int)std::round(width - xpad),
-        (int)std::round(ybase),
-        right_label,
-        fontsmall,
-        fontfile,
-        fontcolor,
-        OIIO::ImageBufAlgo::TextAlignX::Right,
-        OIIO::ImageBufAlgo::TextAlignY::Center
-    );
+    OIIO::ImageBufAlgo::render_text(imageBuf, (int)std::round(width - xpad), (int)std::round(ybase), right_label,
+                                    fontsmall, fontfile, fontcolor, OIIO::ImageBufAlgo::TextAlignX::Right,
+                                    OIIO::ImageBufAlgo::TextAlignY::Center);
 }
 
 // main
 int
-main( int argc, const char * argv[])
+main(int argc, const char* argv[])
 {
     // Helpful for debugging to make sure that any crashes dump a stack
     // trace.
@@ -580,57 +520,47 @@ main( int argc, const char * argv[])
     ArgParse ap;
 
     ap.intro("logctool -- a set of utilities for processing logc encoded images\n");
-    ap.usage("logctool [options] filename...")
-      .add_help(false)
-      .exit_on_error(true);
-    
-    ap.separator("General flags:");
-    ap.arg("--help", &tool.help)
-      .help("Print help message");
-    
-    ap.arg("-v", &tool.verbose)
-      .help("Verbose status messages");
-    
-    ap.arg("--transforms", &tool.transforms)
-      .help("List all transforms");
-    
-    ap.arg("--ei %d:EI", &tool.ei)
-      .help("LogC exposure index");
-    
-    ap.arg("--dataformat %s:DATAFORMAT", &tool.dataformat)
-      .help("LogC format. Options: float (default), uint8, uint10, uint16, uint32");
+    ap.usage("logctool [options] filename...").add_help(false).exit_on_error(true);
 
-    
-    ap.arg("--transform %s:TRANSFORM", &tool.transform)
-      .help("LUT transform");
-    
+    ap.separator("General flags:");
+    ap.arg("--help", &tool.help).help("Print help message");
+
+    ap.arg("-v", &tool.verbose).help("Verbose status messages");
+
+    ap.arg("--transforms", &tool.transforms).help("List all transforms");
+
+    ap.arg("--logc %s:VERSION", &tool.logc).help("Native chart: LogC3 (AWG3, default) or LogC4 (AWG4)");
+    ap.arg("--ei %d:EI", &tool.ei).help("ARRI exposure index (LogC4 curve is EI independent)");
+
+    ap.arg("--dataformat %s:DATAFORMAT", &tool.dataformat)
+        .help("LogC format. Options: float (default), uint8, uint10, uint16, uint32");
+
+
+    ap.arg("--transform %s:TRANSFORM", &tool.transform).help("Output pair (native ARRI or complete OCIO conversion)");
+
+    ap.arg("--ocioconfig %s:FILE", &tool.ocioconfig)
+        .help("OCIO config for additional camera/CG outputs (default: bundled ACES 2.0 studio config)");
+
     ap.separator("Output flags:");
     ap.arg("--outputtype %s:OUTTYPE", &tool.outputtype)
-      .help("Output type. Options: stepchart (default), classic, digitalsg");
-    
-    ap.arg("--outputfilename %s:OUTFILENAME", &tool.outputfilename)
-      .help("Output filename of log steps");
+        .help("Output type. Options: stepchart (default), classic, digitalsg");
 
-    ap.arg("--outputwidth %d:WIDTH", &tool.width)
-      .help("Output width of log steps");
-    
-    ap.arg("--outputheight %d:HEIGHT", &tool.height)
-      .help("Output height of log steps");
-    
-    ap.arg("--outputlinear", &tool.outputlinear)
-      .help("Output linear steps");
-    
-    ap.arg("--outputnolabels", &tool.outputnolabels)
-      .help("Output no labels");
-    
+    ap.arg("--outputfilename %s:OUTFILENAME", &tool.outputfilename).help("Output filename of log steps");
+
+    ap.arg("--outputwidth %d:WIDTH", &tool.width).help("Output width of log steps");
+
+    ap.arg("--outputheight %d:HEIGHT", &tool.height).help("Output height of log steps");
+
+    ap.arg("--outputlinear", &tool.outputlinear).help("Output scene-linear native ARRI gamut (float EXR)");
+
+    ap.arg("--outputnolabels", &tool.outputnolabels).help("Output no labels");
+
     ap.arg("--outputfalsecolorcubefile %s:FILE", &tool.outputfalsecolorcubefile)
-      .help("Optional output false color cube (lut) file");
-    
-    ap.arg("--outputstopscubefile %s:FILE", &tool.outputstopscubefile)
-      .help("Optional output stops cube (lut) file");
-    
-    ap.arg("--outputcolorcubefile %s:FILE", &tool.outputcolorcubefile)
-      .help("Optional output color cube (exr) file");
+        .help("Optional output false color cube (lut) file");
+
+    ap.arg("--outputstopscubefile %s:FILE", &tool.outputstopscubefile).help("Optional output stops cube (lut) file");
+
+    ap.arg("--outputcolorcubefile %s:FILE", &tool.outputcolorcubefile).help("Optional output color cube (exr) file");
 
     // clang-format on
     if (ap.parse_args(argc, (const char**)argv) < 0) {
@@ -644,7 +574,7 @@ main( int argc, const char * argv[])
         ap.abort();
         return EXIT_SUCCESS;
     }
-    
+
     if (!tool.transforms) {
         if (!tool.ei) {
             print_error("missing parameter: ", "ei");
@@ -676,106 +606,64 @@ main( int argc, const char * argv[])
             return EXIT_FAILURE;
         }
     }
-    
+
     // logc program
     print_info("logctool -- a set of utilities for processing logc encoded images");
-    
-    // colorspaces
-    std::map<std::string, LutTransform> transforms;
-    std::string jsonfile = resources_path("logctool.json");
-    std::ifstream json(jsonfile);
-    if (json.is_open()) {
-        ptree pt;
-        read_json(jsonfile, pt);
-        for (const std::pair<const ptree::key_type, ptree>& item : pt) {
-            std::string name = item.first;
-            const ptree data = item.second;
-            LutTransform transform {
-                resources_path(data.get<std::string>("description", "")),
-                resources_path(data.get<std::string>("filename", "")),
-            };
 
-            if (!Filesystem::exists(transform.filename)) {
-                print_warning("'filename' does not exist for transform: ", transform.filename);
-                continue;
-            }
-            transforms[name] = transform;
-        }
-    } else {
-        print_error("could not open transforms file: ", jsonfile);
-        ap.abort();
-        return EXIT_FAILURE;
-    }
-    
+    if (tool.ocioconfig.empty())
+        tool.ocioconfig = resources_path("configs/studio-config-v4.0.0_aces-v2.0_ocio-v2.5.ocio");
     if (tool.transforms) {
-        print_info("Transforms:");
-        for (const std::pair<std::string, LutTransform>& pair : transforms) {
-            print_info("    ", pair.first);
-        }
+        for (const auto& e : logc::ColorTransform::encodings())
+            print_info(e.name + ": ", e.gamut + " / " + e.transfer + " [" + e.ocioName + "]");
         return EXIT_SUCCESS;
     }
-    
-    if (tool.transform.size()) {
-        if (!transforms.count(tool.transform)) {
-            print_error("unknown transform: ", tool.transform);
-            ap.abort();
-            return EXIT_FAILURE;
-        }
-    }
-    
-    // logc midgray
-    float midgray = 0.18f;
-    float midlog = 0.0;
-    
-    // logc colorspace
-    LogC3Colorspace colorspace;
-    std::vector<LogC3Colorspace> colorspaces =
-    {
-        //              ei    cut       a         b         c         d         e         f
-        LogC3Colorspace() = { 160,  0.005561, 5.555556, 0.080216, 0.269036, 0.381991, 5.842037, 0.092778 },
-        LogC3Colorspace() = { 200,  0.006208, 5.555556, 0.076621, 0.266007, 0.382478, 5.776265, 0.092782 },
-        LogC3Colorspace() = { 250,  0.006871, 5.555556, 0.072941, 0.262978, 0.382966, 5.710494, 0.092786 },
-        LogC3Colorspace() = { 320,  0.007622, 5.555556, 0.068768, 0.259627, 0.383508, 5.637732, 0.092791 },
-        LogC3Colorspace() = { 400,  0.008318, 5.555556, 0.064901, 0.256598, 0.383999, 5.571960, 0.092795 },
-        LogC3Colorspace() = { 500,  0.009031, 5.555556, 0.060939, 0.253569, 0.384493, 5.506188, 0.092800 },
-        LogC3Colorspace() = { 640,  0.009840, 5.555556, 0.056443, 0.250219, 0.385040, 5.433426, 0.092805 },
-        //              800   default gamma
-        LogC3Colorspace() = { 800,  0.010591, 5.555556, 0.052272, 0.247190, 0.385537, 5.367655, 0.092809 },
-        LogC3Colorspace() = { 1000, 0.011361, 5.555556, 0.047996, 0.244161, 0.386036, 5.301883, 0.092814 },
-        LogC3Colorspace() = { 1280, 0.012235, 5.555556, 0.043137, 0.240810, 0.386590, 5.229121, 0.092819 },
-        LogC3Colorspace() = { 1600, 0.013047, 5.555556, 0.038625, 0.237781, 0.387093, 5.163350, 0.092824 }
-    };
-    for(LogC3Colorspace logccolorspace : colorspaces) {
-        if (tool.ei == logccolorspace.ei) {
-            colorspace = logccolorspace;
-            break;
-        }
-    }
-    
-    // image data
-    print_info("image data");
-    if (colorspace.ei > 0) {
-        print_info("ei: ", colorspace.ei);
-        if (tool.verbose) {
-            print_info("cut: ", colorspace.cut);
-            print_info("a: ", colorspace.a);
-            print_info("b: ", colorspace.b);
-            print_info("c: ", colorspace.c);
-            print_info("d: ", colorspace.d);
-            print_info("e: ", colorspace.e);
-            print_info("f: ", colorspace.f);
-        }
-    }
-    else {
-        print_error("unknown ei: ", tool.ei);
-        ap.abort();
+    if (tool.logc != "LogC3" && tool.logc != "LogC4") {
+        print_error("--logc must be LogC3 or LogC4");
         return EXIT_FAILURE;
     }
-    
+    if (tool.outputlinear && !tool.transform.empty()) {
+        print_error("--outputlinear selects the native ARRI gamut; choose a linear --transform directly for CG");
+        return EXIT_FAILURE;
+    }
+    if (tool.width < 17 || tool.height < 1) {
+        print_error("output dimensions require width >= 17 and height >= 1");
+        return EXIT_FAILURE;
+    }
+    if (tool.ei <= 0) {
+        print_error("exposure index must be positive");
+        return EXIT_FAILURE;
+    }
+    const std::string outputEncoding = !tool.transform.empty() ? tool.transform
+                                       : tool.outputlinear     ? (tool.logc == "LogC4" ? "AWG4Linear" : "AWG3Linear")
+                                                               : tool.logc;
+    ImageTransformPtr transformProcessor = std::make_shared<ImageTransform>();
+    try {
+        transformProcessor->conversion = std::make_shared<logc::ColorTransform>(outputEncoding, tool.ocioconfig,
+                                                                                tool.ei);
+    } catch (const std::exception& error) {
+        print_error(error.what());
+        return EXIT_FAILURE;
+    }
+    const auto& encoding = transformProcessor->conversion->encoding();
+    const bool nativeARRI = tool.transform.empty() || outputEncoding == "LogC3" || outputEncoding == "LogC4"
+                            || outputEncoding == "AWG3Linear" || outputEncoding == "AWG4Linear";
+    const bool linearCG = encoding.linear;
+    if (linearCG && (tool.dataformat != "float" || Filesystem::extension(tool.outputfilename) != ".exr")) {
+        print_error("scene-linear charts require --dataformat float and an .exr output");
+        return EXIT_FAILURE;
+    }
+    const std::string chartLabel = encoding.gamut + " / " + encoding.transfer
+                                   + (nativeARRI ? " EI:" + int_to_str(tool.ei) : "");
+    print_info("chart: ", chartLabel);
+    float midgray = 0.18f;
+    float midlog = 0;
+    // Patch and neutral generation is always scene-linear AWG3. One shared
+    // processor converts native RGB or XYZ samples into the selected output.
+
     // image format
     TypeDesc typedesc = TypeDesc::UNKNOWN;
     bool is10bit = false;
-    
+
     if (tool.dataformat == "float") {
         typedesc = TypeDesc::FLOAT;
     }
@@ -784,7 +672,7 @@ main( int argc, const char * argv[])
     }
     else if (tool.dataformat == "uint10") {
         typedesc = TypeDesc::UINT16;
-        is10bit = true; // 10bit stored 16bit and bitshifted in formats like DPX
+        is10bit = true;  // 10bit stored 16bit and bitshifted in formats like DPX
     }
     else if (tool.dataformat == "uint16") {
         typedesc = TypeDesc::UINT16;
@@ -797,46 +685,60 @@ main( int argc, const char * argv[])
         ap.abort();
         return EXIT_FAILURE;
     }
-    
-    // lut info
-    ConstConfigRcPtr config = Config::CreateRaw();
-    ConstCPUProcessorRcPtr transformProcessor;
-    
-    if (tool.transform.size()) {
-        LutTransform transform = transforms[tool.transform];
-        FileTransformRcPtr filetransform = FileTransform::Create();
-        filetransform->setSrc(transform.filename.c_str());
-        filetransform->setInterpolation(INTERP_BEST);
-        ConstProcessorRcPtr processor = config->getProcessor(filetransform);
-        transformProcessor = processor->getDefaultCPUProcessor();
-    }
+
+    auto setColorMetadata = [&](ImageSpec& spec) {
+        const bool srgbDPX = Filesystem::extension(tool.outputfilename) == ".dpx" && outputEncoding == "sRGB";
+        if (Filesystem::extension(tool.outputfilename) == ".dpx") {
+            spec.attribute("dpx:Colorimetric", "User defined");
+            spec.attribute("dpx:Transfer", linearCG                     ? "Linear"
+                                           : outputEncoding == "Rec709" ? "ITU-R 709-4"
+                                           : outputEncoding == "sRGB"   ? "User defined"
+                                                                        : "Logarithmic");
+            if (srgbDPX)
+                spec.attribute("ImageDescription", chartLabel);
+        }
+        const auto& c = transformProcessor->conversion->outputSpace().chromaticities();
+        spec.attribute("chromaticities", TypeDesc(TypeDesc::FLOAT, TypeDesc::SCALAR, TypeDesc::NOXFORM, 8), c.data());
+        spec.attribute("logctool:ColorSpace", encoding.gamut);
+        spec.attribute("logctool:TransferFunction", encoding.transfer);
+        spec.attribute("logctool:ChartEncoding", outputEncoding);
+        spec.attribute("logctool:Description", chartLabel);
+        spec.attribute("logctool:TransformBackend", transformProcessor->conversion->isNative() ? "native" : "ocio");
+        if (nativeARRI)
+            spec.attribute("logctool:ExposureIndex", tool.ei);
+        // The config has a named LogC3 space only for EI800.
+        // OIIO's DPX writer maps an sRGB oiio:ColorSpace to its BT.709 enum,
+        // overriding dpx:Transfer. Let the explicit user-defined tag describe
+        // sRGB DPX and retain its full encoding in ImageDescription instead.
+        if (!srgbDPX && (outputEncoding != "LogC3" || tool.ei == 800))
+            spec.attribute("oiio:ColorSpace", outputEncoding == "sRGB" ? "sRGB" : encoding.ocioName);
+    };
     print_info("filename: ", tool.outputfilename);
     print_info("format: ", typedesc);
     if (is10bit) {
         print_info(" 10bit: ", "yes");
     }
-    
+
     // transform
     if (!tool.transform.empty()) {
         print_info("transform: ", tool.transform);
     }
-    
+
     // image data
     int width = tool.width;
     int height = tool.height;
     int channels = tool.channels;
-    int imagesize = width * height * channels;
-    
+
     if (tool.verbose) {
         print_info(" width: ", width);
         print_info(" height: ", height);
         print_info(" channels: ", channels);
     }
-    
+
     size_t typesize = typedesc.size();
-    size_t typelimit = pow(2, typesize*8) - 1;
+    const double typelimit = std::pow(2.0, typesize * 8) - 1;
     size_t type10bitlimit = pow(2, 10) - 1;
-    
+
     if (tool.verbose) {
         print_info(" typesize: ", typesize);
         print_info(" typelimit: ", typelimit);
@@ -846,301 +748,152 @@ main( int argc, const char * argv[])
     if (tool.outputtype == "stepchart") {
         print_info("image: stepchart");
 
-        // signal
-        int signalsize = 17;
-        void* signaldata = (void*)malloc(typesize * signalsize);
-        memset(signaldata, 0, typesize * signalsize);
-        
+        const int signalsize = 17;
+        auto neutralSignal = [&](float linear) {
+            const float value = linear;
+            std::array<float, 3> rgb = { { value, value, value } };
+            if (transformProcessor)
+                transformProcessor->applyRGB(rgb.data());
+            return rgb;
+        };
+        std::vector<std::array<float, 3>> signals;
+        for (int stop = -8; stop <= 8; ++stop)
+            signals.push_back(neutralSignal(std::ldexp(midgray, stop)));
+        midlog = signals[8][0];
         print_info("signal stops: ", signalsize);
-        for(int s=0; s<signalsize; s++) {
-            int relstop = s-8;
-            float lin = pow(2, relstop) * midgray;
-            float log = 0.0;
-            
-            if (tool.outputlinear) {
-                log = lin;
-            } else {
-                log = std::min<float>(colorspace.lin2log(lin), typelimit);
+        // Process in float; OIIO performs saturating unsigned conversion when writing.
+        {
+            ImageSpec spec(width, height, channels, TypeDesc::FLOAT);
+            setColorMetadata(spec);
+            if (is10bit)
+                spec.attribute("oiio:BitsPerSample", 10);
+            ImageBuf imageBuf(spec);
+            const auto background = neutralSignal(0);
+            ImageBufAlgo::fill(imageBuf, { background[0], background[1], background[2] });
+            const int stopwidth = width / signalsize;
+            std::map<int, std::pair<int, double>> stops;
+            for (int stop = 0; stop < signalsize; ++stop) {
+                const double value = typedesc.is_floating_point()
+                                         ? signals[stop][0]
+                                         : std::llround(std::max(0.0, std::min(1.0, double(signals[stop][0])))
+                                                        * typelimit);
+                stops[stop - 8] = { stop * stopwidth + stopwidth / 2, value };
             }
-            
-            if (tool.verbose) {
-                print_info(" stop:  ", relstop);
-                print_info("   lin: ", lin);
-                print_info("   log: ", log);
-            }
-            
-            if (tool.transform.size()) {
-                float rgb[3] = { log, log, log };
-                transformProcessor->applyRGB(rgb);
-                log = rgb[0];
-                if (tool.verbose) {
-                    print_info("   lut: ", log);
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const auto rgb = float(y) / height > .5f
+                                         ? neutralSignal(std::pow(2.0f, float(x) / width * (signalsize - 1) - 8)
+                                                         * midgray)
+                                         : signals[std::min(signalsize - 1, x / stopwidth)];
+                    imageBuf.setpixel(x, y, rgb.data());
                 }
             }
 
-            if (typedesc.is_floating_point()) {
-                memcpy((char*)signaldata + typesize*s, &log, typesize);
-                if (relstop == 0) {
-                    midlog = log;
-                }
-                if (tool.verbose) {
-                    print_info("   value: ", log);
-                }
-            }
-            else {
-                int value = round(typelimit * log);
-                memcpy((char*)signaldata + typesize*s, &value, typesize);
-                if (relstop == 0) {
-                    midlog = log;
-                }
-                if (tool.verbose) {
-                    if (is10bit) {
-                        print_info("   value: ", _10bit_to_str(value));
-                    } else {
-                        print_info("   value: ", int_to_str(value));
-                    }
-                }
-            }
-        }
-        // output image
-        {
-            void* imagedata = malloc(typesize * imagesize);
-            memset(imagedata, 0, typesize * imagesize);
-            
-            // image algo
-            ImageSpec spec (width, height, channels, typedesc);
-            if (is10bit) {
-                spec.attribute("oiio:BitsPerSample", 10);
-            }
-            ImageBuf imageBuf = ImageBuf(spec, imagedata);
-            
-            // background
-            {
-                float log;
-                if (tool.outputlinear) {
-                    log = 0.0f;
-                } else {
-                    log = colorspace.lin2log(0.0f);
-                }
-                if (tool.transform.size()) {
-                    float rgb[3] = { log, log, log };
-                    transformProcessor->applyRGB(rgb);
-                    log = rgb[0];
-                }
-                ImageBufAlgo::fill(imageBuf, {log, log, log});
-            }
-            
-            int stopwidth = floor(width / signalsize);
-            void* pixeldata = (void*)malloc(typesize);
-            std::map<int, std::pair<int, float>> stops;
-            
-            for(int y=0; y<height; ++y) {
-                int stopcount=0;
-                for(int x=0; x<width; ++x) {
-                    int stop = std::min<int>(signalsize - 1, stopcount);
-                    if (((float)y / height) > 0.5) {
-                        float relstop = (((float)x / width) * (signalsize - 1)) - 8;
-                        float lin = pow(2, relstop) * midgray;
-                        float log = 0.0;
-                        if (tool.outputlinear) {
-                            log = lin;
-                        } else {
-                            log = colorspace.lin2log(lin);;
-                        }
-                        if (tool.transform.size()) {
-                            float rgb[3] = { log, log, log };
-                            transformProcessor->applyRGB(rgb);
-                            log = rgb[0];
-                        }
-                        if (typedesc.is_floating_point()) {
-                            memcpy(pixeldata, &log, typesize);
-                        } else {
-                            int value = round(typelimit * log);
-                            memcpy(pixeldata, &value, typesize);
-                        }
-                    }
-                    else {
-                        if (x % stopwidth == 0) {
-                            int stop = std::min<int>(signalsize - 1, stopcount);
-                            int relativestop = stop-8;
-                            memcpy(pixeldata, (char*)signaldata + typesize*stop, typesize);
-                            if (stops.find(relativestop) == stops.end()) {
-                                if (typedesc.is_floating_point()) {
-                                    float log = 0.0;
-                                    memcpy(&log, pixeldata, typesize);
-                                    stops[relativestop] = std::pair<int, float>(stop * stopwidth + stopwidth/2, log);
-                                } else {
-                                    int value = 0;
-                                    memcpy(&value, pixeldata, typesize);
-                                    stops[relativestop] = std::pair<int, float>(stop * stopwidth + stopwidth/2, value);
-                                }
-                            }
-                            stopcount++;
-                        }
-                    }
-                    for(int c=0; c<channels; c++) {
-                        int offset = channels * (width * y + x);
-                        memcpy((char*)imagedata + typesize*offset + typesize*c, pixeldata, typesize);
-                    }
-                }
-            }
-            
             // labels
             {
                 if (!tool.outputnolabels) {
                     float fillwidth = width * 0.4;
                     float fillheight = height * 0.2;
                     float fillcolor[3] = { midlog, midlog, midlog };
-                    
+
                     std::string font = "Roboto.ttf";
                     float fontsmall = height * 0.025;
                     float fontmedium = height * 0.04;
                     float fontlarge = height * 0.08;
                     float fontcolor[] = { 1, 1, 1, 1 };
-                    
+
                     float xbegin = (width - fillwidth) / 2.0;
                     float ybegin = (height - fillheight) / 2.0;
 
-                    ImageBufAlgo::fill(imageBuf, fillcolor,
-                        ROI(
-                            xbegin, width - xbegin, ybegin, height - ybegin
-                        )
-                    );
-                    
-                    for (std::pair<int, std::pair<int, float>> stop : stops) {
+                    ImageBufAlgo::fill(imageBuf, fillcolor, ROI(xbegin, width - xbegin, ybegin, height - ybegin));
+
+                    for (const auto& stop : stops) {
                         int x = stop.second.first;
-                        float value = stop.second.second;
-                        ImageBufAlgo::render_text(imageBuf,
-                            x,
-                            height * 0.04,
-                            std::to_string(stop.first),
-                            fontmedium,
-                            font_path(font),
-                            fontcolor,
-                            ImageBufAlgo::TextAlignX::Center,
-                            ImageBufAlgo::TextAlignY::Center
-                        );
+                        double value = stop.second.second;
+                        const float ink = stop.first > 0 ? 0.0f : 1.0f;
+                        const float stopFont[4] = { ink, ink, ink, 1 };
+                        ImageBufAlgo::render_text(imageBuf, x, height * 0.04, std::to_string(stop.first), fontmedium,
+                                                  font_path(font), stopFont, ImageBufAlgo::TextAlignX::Center,
+                                                  ImageBufAlgo::TextAlignY::Center);
                         // code and signal
                         {
                             std::string code, signal;
                             if (typedesc.is_floating_point()) {
-                                code = float_to_str(value);
+                                code = float_to_str(value, 4);
                                 signal = percent_to_str(value);
-                            } else {
+                            }
+                            else {
                                 if (is10bit) {
                                     code = _10bit_to_str(value);
                                     signal = percent_to_str((float)_10bit_to_int(value) / type10bitlimit);
-                                } else {
+                                }
+                                else {
                                     code = int_to_str(value);
                                     signal = percent_to_str(value / typelimit);
                                 }
                             }
-                            ImageBufAlgo::render_text(
-                                imageBuf,
-                                x,
-                                height * 0.04 + fontmedium,
-                                code,
-                                fontsmall,
-                                font_path(font),
-                                fontcolor,
-                                ImageBufAlgo::TextAlignX::Center,
-                                ImageBufAlgo::TextAlignY::Center
-                            );
-                            ImageBufAlgo::render_text(
-                                imageBuf,
-                                x,
-                                height * 0.04 + fontmedium * 2,
-                                signal,
-                                fontsmall,
-                                font_path(font),
-                                fontcolor,
-                                ImageBufAlgo::TextAlignX::Center,
-                                ImageBufAlgo::TextAlignY::Center
-                            );
+                            ImageBufAlgo::render_text(imageBuf, x, height * 0.04 + fontmedium, code, fontsmall,
+                                                      font_path(font), stopFont, ImageBufAlgo::TextAlignX::Center,
+                                                      ImageBufAlgo::TextAlignY::Center);
+                            ImageBufAlgo::render_text(imageBuf, x, height * 0.04 + fontmedium * 2, signal, fontsmall,
+                                                      font_path(font), stopFont, ImageBufAlgo::TextAlignX::Center,
+                                                      ImageBufAlgo::TextAlignY::Center);
                         }
                     }
-                    
-                    ImageBufAlgo::render_text(imageBuf,
-                        width / 2.0,
-                        height / 2.0,
-                        "LogC3 Ø:" +
-                        float_to_str(midgray) +
-                        " EI:" +
-                        int_to_str(tool.ei),
-                        fontlarge,
-                        font_path(font),
-                        fontcolor,
-                        ImageBufAlgo::TextAlignX::Center,
-                        ImageBufAlgo::TextAlignY::Center
-                    );
-                    
-                    std::string logctool =
-                        "Logctool " +
-                        datetime() +
-                        " " +
-                        Filesystem::filename(tool.outputfilename) +
-                        " (" +
-                        tool.dataformat +
-                        " " +
-                        std::to_string(spec.width) +
-                        "x" +
-                        std::to_string(spec.height) +
-                        ")";
 
-                    if (!tool.transform.empty()) {
-                        logctool += " - transform: " + tool.transform;
-                    }
-                    
-                    ImageBufAlgo::render_text(
-                        imageBuf,
-                        width * 0.02,
-                        height - height * 0.04,
-                        logctool,
-                        fontsmall,
-                        font_path(font),
-                        fontcolor,
-                        ImageBufAlgo::TextAlignX::Left,
-                        ImageBufAlgo::TextAlignY::Center
-                    );
-                    
-                    ImageBufAlgo::render_text(
-                        imageBuf,
-                        width - (width * 0.02),
-                        height - height * 0.04,
-                        "stepchart",
-                        fontsmall,
-                        font_path(font),
-                        fontcolor,
-                        ImageBufAlgo::TextAlignX::Right,
-                        ImageBufAlgo::TextAlignY::Center
-                    );
-                    
-                    if (tool.transform.size()) {
-                        ImageBufAlgo::render_text(
-                            imageBuf,
-                            width / 2.0,
-                            height / 2.0 + fontlarge,
-                            "Transform: " + tool.transform,
-                            fontmedium * 0.8,
-                            font_path(font),
-                            fontcolor,
-                            ImageBufAlgo::TextAlignX::Center,
-                            ImageBufAlgo::TextAlignY::Center
-                        );
-                    }
+                    const std::string title = encoding.transfer + " Ø:" + float_to_str(midgray)
+                                              + (nativeARRI ? " EI:" + int_to_str(tool.ei) : "");
+                    const std::string subtitle = encoding.gamut + " | Midgray: " + float_to_str(midlog, 4);
+                    // Preserve the original compact panel and large title. Fit long gamut
+                    // names inside the panel rather than widening it across the chart.
+                    auto fittedFont = [&](const std::string& text, int preferred) {
+                        const int available = int(fillwidth - height * .04f);
+                        while (preferred > 1
+                               && ImageBufAlgo::text_size(text, preferred, font_path(font)).width() > available)
+                            --preferred;
+                        return preferred;
+                    };
+                    const int titleFont = fittedFont(title, int(fontlarge));
+                    const int subtitleFont = fittedFont(subtitle, int(fontmedium * .8f));
+                    const int titleHeight = ImageBufAlgo::text_size(title, titleFont, font_path(font)).height();
+                    const int subtitleHeight = ImageBufAlgo::text_size(subtitle, subtitleFont, font_path(font)).height();
+                    const float textGap = height * .018f;
+                    const float titleY = height * .5f - (subtitleHeight + textGap) * .5f;
+                    const float subtitleY = height * .5f + (titleHeight + textGap) * .5f;
+                    ImageBufAlgo::render_text(imageBuf, width / 2.0, titleY, title, titleFont, font_path(font),
+                                              fontcolor, ImageBufAlgo::TextAlignX::Center,
+                                              ImageBufAlgo::TextAlignY::Center);
+                    ImageBufAlgo::render_text(imageBuf, width / 2.0, subtitleY, subtitle, subtitleFont, font_path(font),
+                                              fontcolor, ImageBufAlgo::TextAlignX::Center,
+                                              ImageBufAlgo::TextAlignY::Center);
+
+                    // Keep footer text readable even where HDR steps clip in a display preview.
+                    ImageBufAlgo::fill(imageBuf, { background[0], background[1], background[2] },
+                                       ROI(0, width, int(height * .92f), height));
+                    std::string logctool = "Logctool " + datetime() + " " + Filesystem::filename(tool.outputfilename)
+                                           + " (" + tool.dataformat + " " + std::to_string(spec.width) + "x"
+                                           + std::to_string(spec.height) + ")";
+
+                    ImageBufAlgo::render_text(imageBuf, width * 0.02, height - height * 0.04, logctool, fontsmall,
+                                              font_path(font), fontcolor, ImageBufAlgo::TextAlignX::Left,
+                                              ImageBufAlgo::TextAlignY::Center);
+
+                    ImageBufAlgo::render_text(imageBuf, width - (width * 0.02), height - height * 0.04, "stepchart",
+                                              fontsmall, font_path(font), fontcolor, ImageBufAlgo::TextAlignX::Right,
+                                              ImageBufAlgo::TextAlignY::Center);
                 }
             }
             print_info("writing output file: ", tool.outputfilename);
-            
-            if (!imageBuf.write(tool.outputfilename)) {
+
+            if (!imageBuf.write(tool.outputfilename, typedesc)) {
                 print_error("could not write file: ", imageBuf.geterror());
+                return EXIT_FAILURE;
             }
         }
-        
     }
     else if (tool.outputtype == "classic") {
         print_info("type: classic");
-        
+
         // patches
         std::vector<Patch> patches = load_patches(resources_path("classic.json"));
         if (patches.size() != 24) {
@@ -1148,35 +901,24 @@ main( int argc, const char * argv[])
             ap.abort();
             return EXIT_FAILURE;
         }
-        
+
         // output image
         {
-            void* imagedata = (void*)malloc(typesize * imagesize);
-            memset(imagedata, 0, typesize * imagesize);
-            
             // image buf
-            ImageSpec spec (width, height, channels, typedesc);
+            ImageSpec spec(width, height, channels, TypeDesc::FLOAT);
+            setColorMetadata(spec);
             if (is10bit) {
                 spec.attribute("oiio:BitsPerSample", 10);
             }
-            ImageBuf imageBuf = ImageBuf(spec, imagedata);
-            
+            ImageBuf imageBuf(spec);
+
             // background
             {
-                float log;
-                if (tool.outputlinear) {
-                    log = 0.0f;
-                } else {
-                    log = colorspace.lin2log(0.0f);
-                }
-                if (tool.transform.size()) {
-                    float rgb[3] = { log, log, log };
-                    transformProcessor->applyRGB(rgb);
-                    log = rgb[0];
-                }
-                ImageBufAlgo::fill(imageBuf, {log, log, log});
+                float rgb[3] = { 0, 0, 0 };
+                transformProcessor->applyRGB(rgb);
+                ImageBufAlgo::fill(imageBuf, { rgb[0], rgb[1], rgb[2] });
             }
-            
+
             // render
             float spacing = width * 0.02;
             int colorswidth = width * 0.8;
@@ -1184,69 +926,35 @@ main( int argc, const char * argv[])
             int patchcols = 6;
             int patchwidth = (colorswidth - (patchcols + 1) * spacing) / patchcols;
             int patchheight = ((height - height * 0.05) - (patchrows + 1) * spacing) / patchrows;
-            
+
             int imageheight = imageBuf.spec().height;
             float sizecode = imageheight * 0.015f;
             float sizelabel = imageheight * 0.025f;
-            
-            render_patches(imageBuf,
-                           patches,
-                           patchrows,
-                           patchcols,
-                           patchwidth,
-                           patchheight,
-                           spacing,
-                           sizecode,
-                           sizelabel,
-                           colorspace,
-                           typedesc,
-                           is10bit,
-                           typelimit,
-                           tool.outputlinear,
-                           transformProcessor,
-                           tool.outputnolabels,
-                           true);
-            
+
+            render_patches(imageBuf, patches, patchrows, patchcols, patchwidth, patchheight, spacing, sizecode,
+                           sizelabel, typedesc, is10bit, typelimit, transformProcessor, tool.outputnolabels, true);
+
             int referencex = colorswidth;
             int referenceheight = ((height - height * 0.05f) - (2 + 1) * spacing) / 2;
-            
-            render_reference_patches(
-                            imageBuf,
-                            patches,
-                            referencex,
-                            referenceheight,
-                            spacing,
-                            sizecode,
-                            sizelabel,
-                            colorspace,
-                            typedesc,
-                            is10bit,
-                            typelimit,
-                            tool.outputlinear,
-                            transformProcessor,
-                            tool.outputnolabels,
-                            18,
-                            23);
-            
+
+            render_reference_patches(imageBuf, patches, referencex, referenceheight, spacing, sizecode, sizelabel,
+                                     typedesc, is10bit, typelimit, transformProcessor, tool.outputnolabels, 18, 23);
+
             if (!tool.outputnolabels) {
-                render_labels(
-                            imageBuf,
-                            tool.dataformat,
-                            tool.outputfilename,
-                            "colorchecker",
-                            tool.transform);
+                render_labels(imageBuf, tool.dataformat, tool.outputfilename, "Classic", chartLabel);
             }
-            
+
             print_info("writing output file: ", tool.outputfilename);
-            
-            if (!imageBuf.write(tool.outputfilename)) {
+
+            if (!imageBuf.write(tool.outputfilename, typedesc)) {
                 print_error("could not write file: ", imageBuf.geterror());
+                return EXIT_FAILURE;
             }
         }
     }
     else if (tool.outputtype == "digitalsg") {
         print_info("type: digitalsg");
-        
+
         // patches
         std::vector<Patch> patches = load_patches(resources_path("digitalsg.json"));
         if (patches.size() != 140) {
@@ -1254,35 +962,24 @@ main( int argc, const char * argv[])
             ap.abort();
             return EXIT_FAILURE;
         }
-        
+
         // output image
         {
-            void* imagedata = (void*)malloc(typesize * imagesize);
-            memset(imagedata, 0, typesize * imagesize);
-            
             // image algo
-            ImageSpec spec (width, height, channels, typedesc);
+            ImageSpec spec(width, height, channels, TypeDesc::FLOAT);
+            setColorMetadata(spec);
             if (is10bit) {
                 spec.attribute("oiio:BitsPerSample", 10);
             }
-            ImageBuf imageBuf = ImageBuf(spec, imagedata);
-            
+            ImageBuf imageBuf(spec);
+
             // background
             {
-                float log;
-                if (tool.outputlinear) {
-                    log = 0.0f;
-                } else {
-                    log = colorspace.lin2log(0.0f);
-                }
-                if (tool.transform.size()) {
-                    float rgb[3] = { log, log, log };
-                    transformProcessor->applyRGB(rgb);
-                    log = rgb[0];
-                }
-                ImageBufAlgo::fill(imageBuf, {log, log, log});
+                float rgb[3] = { 0, 0, 0 };
+                transformProcessor->applyRGB(rgb);
+                ImageBufAlgo::fill(imageBuf, { rgb[0], rgb[1], rgb[2] });
             }
-            
+
             // render
             float spacing = width * 0.02;
             int colorswidth = width * 0.8;
@@ -1290,80 +987,51 @@ main( int argc, const char * argv[])
             int patchcols = 14;
             int patchwidth = (colorswidth - (patchcols + 1) * spacing) / patchcols;
             int patchheight = ((height - height * 0.05) - (patchrows + 1) * spacing) / patchrows;
-            
+
             int imageheight = imageBuf.spec().height;
             float sizecode = imageheight * 0.015f;
             float sizelabel = imageheight * 0.008f;
-            
-            render_patches(imageBuf,
-                           patches,
-                           patchrows,
-                           patchcols,
-                           patchwidth,
-                           patchheight,
-                           spacing,
-                           sizecode,
-                           sizelabel,
-                           colorspace,
-                           typedesc,
-                           is10bit,
-                           typelimit,
-                           tool.outputlinear,
-                           transformProcessor,
-                           tool.outputnolabels,
-                           false);
-            
+
+            render_patches(imageBuf, patches, patchrows, patchcols, patchwidth, patchheight, spacing, sizecode,
+                           sizelabel, typedesc, is10bit, typelimit, transformProcessor, tool.outputnolabels, false);
+
             int referencex = colorswidth;
             int referenceheight = ((height - height * 0.05f) - (2 + 1) * spacing) / 2;
 
-            render_reference_patches(
-                            imageBuf,
-                            patches,
-                            referencex,
-                            referenceheight,
-                            spacing,
-                            sizecode,
-                            sizelabel,
-                            colorspace,
-                            typedesc,
-                            is10bit,
-                            typelimit,
-                            tool.outputlinear,
-                            transformProcessor,
-                            tool.outputnolabels,
-                            0,
-                            20);
-            
+            render_reference_patches(imageBuf, patches, referencex, referenceheight, spacing, sizecode, sizelabel,
+                                     typedesc, is10bit, typelimit, transformProcessor, tool.outputnolabels, 0, 20);
+
             if (!tool.outputnolabels) {
-                render_labels(
-                            imageBuf,
-                            tool.dataformat,
-                            tool.outputfilename,
-                            "colorchecker",
-                            tool.transform);
+                render_labels(imageBuf, tool.dataformat, tool.outputfilename, "Digital SG", chartLabel);
             }
-            
+
             print_info("writing output file: ", tool.outputfilename);
-            
-            if (!imageBuf.write(tool.outputfilename)) {
+
+            if (!imageBuf.write(tool.outputfilename, typedesc)) {
                 print_error("could not write file: ", imageBuf.geterror());
+                return EXIT_FAILURE;
             }
         }
-
-    } else {
+    }
+    else {
         print_error("unknown output type: ", tool.outputtype);
         ap.abort();
         return EXIT_FAILURE;
     }
-    
+
+    auto sceneLuminance = [&](float r, float g, float b) {
+        float rgb[3] = { r, g, b };
+        return transformProcessor->conversion->sceneLuminance(rgb);
+    };
+
     // output stops cube (LUT) file
     if (tool.outputfalsecolorcubefile.length()) {
         print_info("writing output false color cube (lut) file: ", tool.outputfalsecolorcubefile);
-        
+
         int size = 32 + 1;
         int nsize = size * size * size;
         std::vector<float> values;
-        
+
         // table
         std::vector<Imath::Vec4<float>> colors {
             // purple - black clipping
@@ -1371,84 +1039,75 @@ main( int argc, const char * argv[])
             // blue
             Imath::Vec4<float>(-4, 200, 0.6f, 0.6f),
             // gray
-            Imath::Vec4<float>(0 , 90.0, 0.1f, 0.5f),
+            Imath::Vec4<float>(0, 90.0, 0.1f, 0.5f),
             // pink
-            Imath::Vec4<float>(1 , 330.0f, 0.8f, 0.9f),
+            Imath::Vec4<float>(1, 330.0f, 0.8f, 0.9f),
             // yellow
-            Imath::Vec4<float>(2.5 , 50, 0.8f, 0.9f),
+            Imath::Vec4<float>(2.5, 50, 0.8f, 0.9f),
             // red - white clipping
-            Imath::Vec4<float>(6 , 5.0f, 0.6f, 1.0f),
+            Imath::Vec4<float>(6, 5.0f, 0.6f, 1.0f),
         };
-        
+
         for (Imath::Vec4<float>& color : colors) {
-            float lin = pow(2, color[0]+0.5f) * midgray;
-            float log = std::min<float>(colorspace.lin2log(lin), 1.0f);
-            if (tool.transform.size()) {
-                float rgb[3] = { log, log, log };
-                transformProcessor->applyRGB(rgb);
-                log = rgb[0];
-            }
-            color[0] = log;
+            color[0] = std::pow(2.0f, color[0] + .5f) * midgray;
         }
-    
+
         for (unsigned i = 0; i < nsize; ++i) {
             float r = std::max(0.0f, std::min(1.0f, static_cast<float>(i % size) / (size - 1)));
             float g = std::max(0.0f, std::min(1.0f, static_cast<float>((i / size) % size) / (size - 1)));
             float b = std::max(0.0f, std::min(1.0f, static_cast<float>((i / (size * size)) % size) / (size - 1)));
-            float y = 0.2126 * r + 0.7152 * g + 0.0722 * b; // use Rec709 coeff
+            double y = sceneLuminance(r, g, b);
 
             int index = 0;
             for (Imath::Vec4<float>& color : colors) {
                 if (y <= color[0] || index == colors.size() - 1) {
-                    Imath::Vec3<float> rgb = hsv_to_rgb(
-                        Imath::Vec3<float>(color[1], color[2], color[3])
-                    );
-                    values.push_back(pow_gamma(rgb[0], 2.2f));
-                    values.push_back(pow_gamma(rgb[1], 2.2f));
-                    values.push_back(pow_gamma(rgb[2], 2.2f));
+                    Imath::Vec3<float> rgb = hsv_to_rgb(Imath::Vec3<float>(color[1], color[2], color[3]));
+                    values.push_back(srgb_to_linear(rgb[0]));
+                    values.push_back(srgb_to_linear(rgb[1]));
+                    values.push_back(srgb_to_linear(rgb[2]));
                     break;
                 }
                 index++;
             }
         }
-        
+
         std::ofstream outputFile(tool.outputfalsecolorcubefile);
         if (outputFile) {
             outputFile << "# LogCTool False color LUT" << std::endl;
-            outputFile << "#   Input: LogC3 EI: " << tool.ei << std::endl;
+            outputFile << "#   Chart: " << chartLabel << std::endl;
+            outputFile << "#   Input: " << chartLabel << std::endl;
+            outputFile << "#   Exposure bands: decoded scene-linear luminance" << std::endl;
             if (tool.transform.size()) {
-            outputFile << "#        : Transform: " << tool.transform << std::endl;
+                outputFile << "#        : Transform: " << tool.transform << std::endl;
             }
             outputFile << "#        : floating point data (range 0.0 - 1.0)" << std::endl;
             outputFile << "#  Output: False color luminance colors" << std::endl;
-            outputFile << "#        : floating point data (range 0.0 - 1.0)" << std::endl;
+            outputFile << "#        : linear Rec.709 RGB (range 0.0 - 1.0)" << std::endl;
             outputFile << std::endl;
             outputFile << "LUT_3D_SIZE " << size << std::endl;
             outputFile << "DOMAIN_MIN 0.0 0.0 0.0" << std::endl;
             outputFile << "DOMAIN_MAX 1.0 1.0 1.0" << std::endl;
             outputFile << std::endl;
-            
+
             for (unsigned i = 0; i < nsize; ++i) {
-                outputFile << values[i * 3] << " "
-                           << values[i * 3 + 1] << " "
-                           << values[i * 3 + 2] << std::endl;
+                outputFile << values[i * 3] << " " << values[i * 3 + 1] << " " << values[i * 3 + 2] << std::endl;
             }
             outputFile.close();
-            
-        } else {
-            print_error("could not open output false color cube (lut) file: ", tool.outputfalsecolorcubefile);
         }
-        
+        else {
+            print_error("could not open output false color cube (lut) file: ", tool.outputfalsecolorcubefile);
+            return EXIT_FAILURE;
+        }
     }
-    
+
     // output stops cube (LUT) file
     if (tool.outputstopscubefile.length()) {
         print_info("writing output stops cube (lut) file: ", tool.outputstopscubefile);
-        
+
         int size = 32 + 1;
         int nsize = size * size * size;
         std::vector<float> values;
-        
+
         // table
         std::vector<Imath::Vec4<float>> colors {
             // blacks
@@ -1464,81 +1123,73 @@ main( int argc, const char * argv[])
             Imath::Vec4<float>(-2, 90.0f, 0.6f, 0.6f),
             Imath::Vec4<float>(-1, 90.0f, 0.4f, 0.8f),
             // gray
-            Imath::Vec4<float>(0 , 90.0, 0.1f, 0.5f),
+            Imath::Vec4<float>(0, 90.0, 0.1f, 0.5f),
             // yellow
-            Imath::Vec4<float>(1 , 60.0f, 0.8f, 0.9f),
-            Imath::Vec4<float>(2 , 60.0f, 0.6f, 1.0f),
+            Imath::Vec4<float>(1, 60.0f, 0.8f, 0.9f),
+            Imath::Vec4<float>(2, 60.0f, 0.6f, 1.0f),
             // orange
-            Imath::Vec4<float>(3 , 40.0f, 0.8f, 0.9f),
-            Imath::Vec4<float>(4 , 40.0f, 0.6f, 1.0f),
+            Imath::Vec4<float>(3, 40.0f, 0.8f, 0.9f),
+            Imath::Vec4<float>(4, 40.0f, 0.6f, 1.0f),
             // cerise
-            Imath::Vec4<float>(5 , 330.0f, 0.8f, 0.9f),
-            Imath::Vec4<float>(6 , 330.0f, 0.6f, 1.0f),
+            Imath::Vec4<float>(5, 330.0f, 0.8f, 0.9f),
+            Imath::Vec4<float>(6, 330.0f, 0.6f, 1.0f),
             // pink
-            Imath::Vec4<float>(7 , 90.0f, 0.0f, 0.9f),
-            Imath::Vec4<float>(8 , 90.0f, 0.0f, 1.0f),
+            Imath::Vec4<float>(7, 90.0f, 0.0f, 0.9f),
+            Imath::Vec4<float>(8, 90.0f, 0.0f, 1.0f),
         };
-        
+
         for (Imath::Vec4<float>& color : colors) {
-            float lin = pow(2, color[0]+0.5f) * midgray;
-            float log = std::min<float>(colorspace.lin2log(lin), 1.0f);
-            if (tool.transform.size()) {
-                float rgb[3] = { log, log, log };
-                transformProcessor->applyRGB(rgb);
-                log = rgb[0];
-            }
-            color[0] = log;
+            color[0] = std::pow(2.0f, color[0] + .5f) * midgray;
         }
-    
+
         for (unsigned i = 0; i < nsize; ++i) {
             float r = std::max(0.0f, std::min(1.0f, static_cast<float>(i % size) / (size - 1)));
             float g = std::max(0.0f, std::min(1.0f, static_cast<float>((i / size) % size) / (size - 1)));
             float b = std::max(0.0f, std::min(1.0f, static_cast<float>((i / (size * size)) % size) / (size - 1)));
-            float y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            double y = sceneLuminance(r, g, b);
 
             int index = 0;
             for (Imath::Vec4<float>& color : colors) {
                 if (y <= color[0] || index == colors.size() - 1) {
-                    Imath::Vec3<float> rgb = hsv_to_rgb(
-                        Imath::Vec3<float>(color[1], color[2], color[3])
-                    );
-                    values.push_back(pow_gamma(rgb[0], 2.2f));
-                    values.push_back(pow_gamma(rgb[1], 2.2f));
-                    values.push_back(pow_gamma(rgb[2], 2.2f));
+                    Imath::Vec3<float> rgb = hsv_to_rgb(Imath::Vec3<float>(color[1], color[2], color[3]));
+                    values.push_back(srgb_to_linear(rgb[0]));
+                    values.push_back(srgb_to_linear(rgb[1]));
+                    values.push_back(srgb_to_linear(rgb[2]));
                     break;
                 }
                 index++;
             }
         }
-        
+
         std::ofstream outputFile(tool.outputstopscubefile);
         if (outputFile) {
             outputFile << "# LogCTool Stops LUT" << std::endl;
-            outputFile << "#   Input: LogC3 EI: " << tool.ei << std::endl;
+            outputFile << "#   Chart: " << chartLabel << std::endl;
+            outputFile << "#   Input: " << chartLabel << std::endl;
+            outputFile << "#   Exposure bands: decoded scene-linear luminance" << std::endl;
             if (tool.transform.size()) {
-            outputFile << "#        : Transform: " << tool.transform << std::endl;
+                outputFile << "#        : Transform: " << tool.transform << std::endl;
             }
             outputFile << "#        : floating point data (range 0.0 - 1.0)" << std::endl;
             outputFile << "#  Output: Stops luminance colors" << std::endl;
-            outputFile << "#        : floating point data (range 0.0 - 1.0)" << std::endl;
+            outputFile << "#        : linear Rec.709 RGB (range 0.0 - 1.0)" << std::endl;
             outputFile << std::endl;
             outputFile << "LUT_3D_SIZE " << size << std::endl;
             outputFile << "DOMAIN_MIN 0.0 0.0 0.0" << std::endl;
             outputFile << "DOMAIN_MAX 1.0 1.0 1.0" << std::endl;
             outputFile << std::endl;
-            
+
             for (unsigned i = 0; i < nsize; ++i) {
-                outputFile << values[i * 3] << " "
-                           << values[i * 3 + 1] << " "
-                           << values[i * 3 + 2] << std::endl;
+                outputFile << values[i * 3] << " " << values[i * 3 + 1] << " " << values[i * 3 + 2] << std::endl;
             }
             outputFile.close();
-            
-        } else {
+        }
+        else {
             print_error("could not open output stops cube (lut) file: ", tool.outputstopscubefile);
+            return EXIT_FAILURE;
         }
     }
-    
+
     // output color cube (exr) file
     if (tool.outputcolorcubefile.length()) {
         print_info("writing output color cube (exr) file: ", tool.outputcolorcubefile);
@@ -1548,17 +1199,9 @@ main( int argc, const char * argv[])
         int width = cubeSize * cubeSize;
         int height = cubeSize;
 
-        const TypeDesc typedesc = TypeDesc::HALF;
-        const size_t typesize = typedesc.size();
-        const size_t imagesize = size_t(width) * size_t(height) * size_t(channels);
-
-        void* imagedata = malloc(typesize * imagesize);
-        memset(imagedata, 0, typesize * imagesize);
-
-        ImageSpec spec(width, height, channels, typedesc);
+        ImageSpec spec(width, height, channels, TypeDesc::FLOAT);
         spec.channelnames = { "R", "G", "B" };
-
-        ImageBuf imageBuf(spec, imagedata);
+        ImageBuf imageBuf(spec);
         for (int b = 0; b < cubeSize; ++b) {
             const float bv = float(b) / float(cubeSize - 1);
 
@@ -1580,10 +1223,8 @@ main( int argc, const char * argv[])
         }
         if (!imageBuf.write(tool.outputcolorcubefile)) {
             print_error("could not write output color cube (exr) file: ", imageBuf.geterror());
-            free(imagedata);
             return 1;
         }
-        free(imagedata);
     }
     return 0;
 }
